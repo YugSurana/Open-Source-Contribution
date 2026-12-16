@@ -20,6 +20,7 @@ Pipeline:
 from __future__ import annotations
 
 import html
+import json
 import logging
 import os
 import random
@@ -52,6 +53,34 @@ MAX_HTTP_RETRIES = 5
 MAX_GEMINI_RETRIES = 6
 GEMINI_MIN_INTERVAL_SEC = float(os.environ.get("GEMINI_MIN_INTERVAL_SEC", "0.75"))
 MAX_HUNK_PROMPT_CHARS = 12000
+MAX_FILE_DIFF_LINES_FOR_INLINE = 400
+MAX_COLLAPSIBLE_DIFF_CHARS = 25000
+
+SKIPPED_LOCK_OR_DATA_FILENAMES: set[str] = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "cargo.lock",
+    "poetry.lock",
+    "pipfile.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "go.sum",
+    "uv.lock",
+    "bun.lock",
+    "bun.lockb",
+}
+
+SKIPPED_DATA_OR_GENERATED_SUFFIXES: tuple[str, ...] = (
+    ".csv",
+    ".tsv",
+    ".parquet",
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".snap",
+    ".lock",
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1168,9 +1197,29 @@ def render_hunk_markdown_table(hunk: DiffHunk, lang: str) -> str:
     )
 
 
+def is_oversized_or_generated_file(file_diff: FileDiff) -> tuple[bool, str]:
+    """Detect lockfiles, bulk data files, or huge diffs that should skip per-hunk AI calls."""
+    lower_name = Path(file_diff.display_path).name.lower()
+    if lower_name in SKIPPED_LOCK_OR_DATA_FILENAMES:
+        return True, "auto-generated lockfile"
+    if any(lower_name.endswith(suffix) for suffix in SKIPPED_DATA_OR_GENERATED_SUFFIXES):
+        return True, "bulk data or generated asset"
+    total_hunk_lines = sum(len(h.lines) for h in file_diff.hunks)
+    if total_hunk_lines > MAX_FILE_DIFF_LINES_FOR_INLINE:
+        return True, f"large diff ({total_hunk_lines:,} lines across {len(file_diff.hunks)} hunk(s))"
+    return False, ""
+
+
 def render_collapsible_color_diff(file_diff: FileDiff) -> str:
     """Render a collapsible `<details>` block containing the file's unified ```diff block."""
-    backtick_runs = [len(m.group(0)) for m in re.finditer(r"`+", file_diff.raw_diff)]
+    diff_body = file_diff.raw_diff
+    if len(diff_body) > MAX_COLLAPSIBLE_DIFF_CHARS:
+        diff_body = (
+            diff_body[:MAX_COLLAPSIBLE_DIFF_CHARS]
+            + "\n\n... [diff truncated for Markdown readability — view full diff on GitHub] ..."
+        )
+
+    backtick_runs = [len(m.group(0)) for m in re.finditer(r"`+", diff_body)]
     fence_len = max(3, (max(backtick_runs) + 1) if backtick_runs else 3)
     fence = "`" * fence_len
     escaped_filename = html.escape(file_diff.display_path)
@@ -1181,7 +1230,7 @@ def render_collapsible_color_diff(file_diff: FileDiff) -> str:
             f"<summary>View Red/Green Color Diff for <code>{escaped_filename}</code></summary>",
             "",
             f"{fence}diff",
-            file_diff.raw_diff,
+            diff_body,
             fence,
             "",
             "</details>",
@@ -1202,7 +1251,13 @@ class GeminiDocumenter:
         self.model = model
         self._last_call_ts = 0.0
 
-    def _generate_text(self, system_instruction: str, user_prompt: str) -> str:
+    def _generate_text(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        *,
+        response_mime_type: str | None = None,
+    ) -> str:
         """Call Gemini with pacing and exponential-backoff retry on rate-limit/transient errors."""
         last_exc: Exception | None = None
 
@@ -1213,13 +1268,16 @@ class GeminiDocumenter:
 
             try:
                 self._last_call_ts = time.time()
+                config_kwargs: dict[str, Any] = {
+                    "system_instruction": system_instruction,
+                    "temperature": 0.2,
+                }
+                if response_mime_type:
+                    config_kwargs["response_mime_type"] = response_mime_type
                 response = self.client.models.generate_content(
                     model=self.model,
                     contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.2,
-                    ),
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
                 text = (response.text or "").strip()
                 if text:
@@ -1376,6 +1434,106 @@ class GeminiDocumenter:
 
         raw = self._generate_text(system_instruction, user_prompt)
         return _format_rationale_blockquote(raw)
+
+    def explain_file_hunks(
+        self,
+        *,
+        pr_title: str,
+        pr_body: str,
+        closing_issues: list[dict[str, Any]],
+        filepath: str,
+        hunks: list[DiffHunk],
+    ) -> dict[int, str]:
+        """
+        Explain all hunks of a single file in ONE batched structured JSON Gemini call
+        (falling back to per-hunk calls only if a hunk is missing from JSON output).
+        """
+        if len(hunks) == 1:
+            return {
+                1: self.explain_hunk(
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    closing_issues=closing_issues,
+                    filepath=filepath,
+                    hunk=hunks[0],
+                    hunk_index=1,
+                    total_hunks=1,
+                )
+            }
+
+        issue_titles = ", ".join(
+            f"#{iss.get('number')} ({(iss.get('title') or '').strip()})"
+            for iss in closing_issues
+            if iss.get("number")
+        ) or "None linked"
+
+        pr_context = (pr_body or "").strip()
+        if len(pr_context) > 2000:
+            pr_context = pr_context[:2000] + "\n...[truncated]"
+
+        per_hunk_budget = max(1500, MAX_HUNK_PROMPT_CHARS // max(len(hunks), 1))
+        hunk_sections: list[str] = []
+        for idx, hunk in enumerate(hunks, start=1):
+            snippet = hunk.raw_text
+            if len(snippet) > per_hunk_budget:
+                half = per_hunk_budget // 2
+                snippet = (
+                    snippet[:half]
+                    + "\n...[middle lines omitted for prompt brevity]...\n"
+                    + snippet[-half:]
+                )
+            hunk_sections.append(f"### Hunk {idx}\n```diff\n{snippet}\n```")
+
+        system_instruction = (
+            "You are a senior software engineer reviewing a merged open-source Pull Request. "
+            "For EACH numbered hunk in the file, write 2-4 concise, technically specific sentences "
+            "explaining what changed in that specific hunk and why this approach was chosen over "
+            "the previous logic. "
+            'Return ONLY a valid JSON object mapping each 1-based hunk number as a string ("1", "2", ...) '
+            "to its plain-prose explanation string (no markdown headings, bullets, or prefixes)."
+        )
+
+        user_prompt = (
+            f"PR Title: {pr_title}\n"
+            f"Linked Issue(s): {issue_titles}\n"
+            f"PR Description Context:\n{pr_context or '(No PR description)'}\n\n"
+            f"File: {filepath} ({len(hunks)} hunks)\n\n"
+            + "\n\n".join(hunk_sections)
+        )
+
+        results: dict[int, str] = {}
+        try:
+            raw_json = self._generate_text(
+                system_instruction,
+                user_prompt,
+                response_mime_type="application/json",
+            )
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                for idx in range(1, len(hunks) + 1):
+                    val = parsed.get(str(idx)) or parsed.get(idx)
+                    if isinstance(val, str) and val.strip():
+                        results[idx] = _format_rationale_blockquote(val)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Batched JSON rationale failed for %s (%s); falling back per-hunk.",
+                filepath,
+                exc,
+            )
+
+        for idx, hunk in enumerate(hunks, start=1):
+            if idx not in results:
+                results[idx] = self.explain_hunk(
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    closing_issues=closing_issues,
+                    filepath=filepath,
+                    hunk=hunk,
+                    hunk_index=idx,
+                    total_hunks=len(hunks),
+                )
+
+        return results
 
 
 def _normalize_two_bullet_summary(raw: str, pr_title: str) -> str:
@@ -1654,26 +1812,34 @@ def compose_pr_markdown(
                     sections.append("_File metadata/rename change without line-level diff hunks._")
                 sections.append("")
             else:
-                total_hunks = len(fdiff.hunks)
-                for hunk_idx, hunk in enumerate(fdiff.hunks, start=1):
-                    ctx_label = (
-                        f" — {format_inline_code(hunk.section_context)}"
-                        if hunk.section_context
-                        else ""
-                    )
+                skip_inline, skip_reason = is_oversized_or_generated_file(fdiff)
+                if skip_inline:
                     sections.append(
-                        f"#### Hunk {hunk_idx} of {total_hunks} "
-                        f"(`@@ -{hunk.old_start},{hunk.old_count} +{hunk.new_start},{hunk.new_count} @@`){ctx_label}"
+                        f"_Skipped inline side-by-side table and per-hunk AI breakdown for this {skip_reason}. "
+                        "Expand the collapsible diff below or view the full PR on GitHub._"
                     )
                     sections.append("")
-                    sections.append(render_hunk_markdown_table(hunk, lang))
-                    sections.append("")
-                    rationale = hunk_rationales.get(
-                        (file_idx, hunk_idx),
-                        "> **Why this change was made:** Updated this code section as part of the pull request.",
-                    )
-                    sections.append(rationale)
-                    sections.append("")
+                else:
+                    total_hunks = len(fdiff.hunks)
+                    for hunk_idx, hunk in enumerate(fdiff.hunks, start=1):
+                        ctx_label = (
+                            f" — {format_inline_code(hunk.section_context)}"
+                            if hunk.section_context
+                            else ""
+                        )
+                        sections.append(
+                            f"#### Hunk {hunk_idx} of {total_hunks} "
+                            f"(`@@ -{hunk.old_start},{hunk.old_count} +{hunk.new_start},{hunk.new_count} @@`){ctx_label}"
+                        )
+                        sections.append("")
+                        sections.append(render_hunk_markdown_table(hunk, lang))
+                        sections.append("")
+                        rationale = hunk_rationales.get(
+                            (file_idx, hunk_idx),
+                            "> **Why this change was made:** Updated this code section as part of the pull request.",
+                        )
+                        sections.append(rationale)
+                        sections.append("")
 
             sections.append(render_collapsible_color_diff(fdiff))
             sections.append("")
@@ -1756,23 +1922,26 @@ def process_single_pr(
 
     hunk_rationales: dict[tuple[int, int], str] = {}
     for file_idx, fdiff in enumerate(file_diffs):
-        total_hunks = len(fdiff.hunks)
-        for hunk_idx, hunk in enumerate(fdiff.hunks, start=1):
-            logger.info(
-                "  Generating hunk rationale for %s (hunk %d/%d)...",
-                fdiff.display_path,
-                hunk_idx,
-                total_hunks,
-            )
-            hunk_rationales[(file_idx, hunk_idx)] = gemini.explain_hunk(
-                pr_title=pr_title,
-                pr_body=pr_body,
-                closing_issues=closing_issues,
-                filepath=fdiff.display_path,
-                hunk=hunk,
-                hunk_index=hunk_idx,
-                total_hunks=total_hunks,
-            )
+        if not fdiff.hunks:
+            continue
+        skip_inline, skip_reason = is_oversized_or_generated_file(fdiff)
+        if skip_inline:
+            logger.info("  Skipping per-hunk AI breakdown for %s (%s)", fdiff.display_path, skip_reason)
+            continue
+        logger.info(
+            "  Generating rationale for %s (%d hunk(s), batched)...",
+            fdiff.display_path,
+            len(fdiff.hunks),
+        )
+        file_rationales = gemini.explain_file_hunks(
+            pr_title=pr_title,
+            pr_body=pr_body,
+            closing_issues=closing_issues,
+            filepath=fdiff.display_path,
+            hunks=fdiff.hunks,
+        )
+        for hunk_idx, rationale_md in file_rationales.items():
+            hunk_rationales[(file_idx, hunk_idx)] = rationale_md
 
     # Step 5 & 6: Compose full document with 100% verbatim discussion thread and write to contributions/
     markdown_doc = compose_pr_markdown(
